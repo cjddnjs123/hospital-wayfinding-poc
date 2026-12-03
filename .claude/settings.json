@@ -43,6 +43,8 @@
       "PowerShell(gh pr merge:*)",
       "PowerShell(powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\cjddn\\.claude\\gpt-sync\\install.ps1\" -Force)",
       "PowerShell(powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\gpt\\scripts\\claude\\install.ps1\" -Force)",
+      "Bash(powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\cjddn\\.claude\\gpt-sync\\install.ps1\" -Force)",
+      "Bash(powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\gpt\\scripts\\claude\\install.ps1\" -Force)",
       "Read",
       "Write",
       "Edit",
