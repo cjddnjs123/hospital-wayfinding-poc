@@ -120,8 +120,10 @@ SCREEN_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 SKIP_PREVIEW_RE = re.compile(r"시안\s*없이|바로\s*구현|시안\s*필요\s*없음|시안\s*생략")
-APPROVE_PREVIEW_RE = re.compile(r"승인|확정|이대로|시안대로|좋아|추천대로|진행해")
+IMPLEMENT_SAID = r"구현(?:\s*(?:해|하자|하세요|합시다|하면\s*돼|시작|진행|ㄱ)|[\s.!~]*$)"
+APPROVE_PREVIEW_RE = re.compile(r"승인|확정|이대로|시안대로|좋아|추천대로|진행해|" + IMPLEMENT_SAID)
 REJECT_PREVIEW_RE = re.compile(r"거절|아니|안\s*(?:돼|했|해|함|할)|하지\s*마|말아|보류|철회|취소|멈춰|중단|미승인|반려|다시\s*(?:그려|만들)|승인\s*(?:전|대기|아직|못|없)|승인하지")
+WAIT_QUESTION_RE = re.compile(r"기다릴[ \t]*동안(?=[ \t]*할[ \t]*수[ \t]*[있잇][^.!?？\n]*[?？])")
 # 사후 검토 선언(workflow/34 §2.1).
 POST_REVIEW_RE = re.compile(r"^[ \t]*\**[ \t]*사후[ \t]*검토[ \t]*\**[ \t]*[:：]", re.M)
 FIDELITY_RE = re.compile(r"충실도\s*(?:\*\*)?\s*[:：]\s*(?:\*\*)?\s*([123])")
@@ -371,6 +373,79 @@ def transcript_lines_reversed(handle):
         yield carry
 
 
+HOST_SIGNAL_TAGS = ("<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<system-reminder>")
+# 닫힌 알림 블록만 뗀다(닫는 태그가 없으면 그대로 둔다). 앞·중간·뒤 어디에 붙어도 대표 글이 아니다.
+REMINDER_BLOCK_RE = re.compile(r"<system-reminder>[^<]*(?:<(?!/system-reminder>)[^<]*)*</system-reminder>")
+
+
+def strip_reminders(text):
+    """사용자 줄에 앱이 붙인 `<system-reminder>` 블록을 뗀다(Stop 훅 approval-card-stop.user_entry_text는 앞 블록만 뗀다).
+
+    2026-12-19 애디라 확장 검색 방문 화면: 대표의 「승인」 앞에 앱이 「Linked sessions now」 알림 블록을 붙여 줄 전체가
+    앱 알림으로 빠졌다. Stop 훅은 블록을 떼고 승인을 장부에 적었는데 이 훅은 승인 메시지 자체를 못 봐 화면 수정이 막혔다.
+    """
+    return REMINDER_BLOCK_RE.sub("", text) if "<system-reminder>" in (text or "") else (text or "")
+
+
+def is_host_signal(data, body):
+    """앱·하네스가 넣은 알림 줄(백그라운드 작업 끝남·하위 세션 소식·PR 감시)이면 참. 대표가 쓴 글이 아니다.
+
+    백그라운드 작업 끝남 알림이 새 사용자 메시지로 읽혀 턴 끝 `사후 검토:` 선언이 지워졌고, 부속 세션이
+    화면 수정을 끝내 못 했다(2026-12-14 플루미라 자동 글쓰기 일정 세션 재현).
+    """
+    origin = data.get("origin")
+    if isinstance(origin, dict) and str(origin.get("kind") or "human") != "human":
+        return True
+    if data.get("turnOrigin") == "host_synthetic":
+        return True
+    # 앞의 알림 블록만 떼고 대표 글이 남으면 대표 메시지다(블록만 있는 줄은 빈 글이라 알림으로 본다).
+    text = strip_reminders(flatten_text(body)).strip()
+    return not text or text.startswith(HOST_SIGNAL_TAGS)
+
+
+# 앱이 다른 세션의 지시로 연 세션의 첫 메시지(시작 브리프). host_synthetic 줄이지만 교대·하위 세션의 시안 주소가 여기 있다.
+SESSION_BRIEF_RE = re.compile(r"Background \(from the session that started this one\)|^Task:[ \t]*$", re.M)
+
+
+def is_session_brief(body):
+    """다른 세션이 이 세션을 시작하며 준 브리프면 참. 대표 글이 아니라 승인·거절로는 읽지 않고 시안 범위(승인 장부)로만 쓴다.
+
+    2026-12-15 애디라 교대 세션: 12-14의 is_host_signal 이 브리프 줄(turnOrigin host_synthetic)을 통째로 빼서, 브리프에 적힌
+    승인 장부의 시안(HaIp…·218:807)으로도 화면 수정이 막혔다(session_rotate.py 「교대 세션은 브리프 시안으로 연다」가 깨짐).
+    """
+    return bool(SESSION_BRIEF_RE.search(flatten_text(body)))
+
+
+def codex_message(row):
+    """독립 레포 훅에서도 실제 대화만 읽는다. 이벤트 사본·도구 결과·질문 원문은 승인 근거가 아니다."""
+    item = row.get("payload")
+    if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") not in ("user", "assistant"):
+        return {}
+    role, blocks = item["role"], item.get("content")
+    if not isinstance(blocks, list) or item.get("phase") not in (None, "commentary", "final_answer"):
+        return {}
+    kind = "input_text" if role == "user" else "output_text"
+    value = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and b.get("type") == kind
+                      and isinstance(b.get("text"), str)).strip()
+    if not value or is_host_signal(row, value) or is_host_signal(item, value):
+        return {}
+    if role == "user":
+        if value.startswith(("# AGENTS.md instructions", "<environment_context", "<user_instructions",
+                             "<turn_aborted", "[gpt 훅", "<hook_prompt", "<system-reminder")):
+            return {}
+        if value.startswith("<send_user_message_question_reply>"):
+            # 독립 사본은 질문과 시안 연결을 입증하지 못한다. 승인으로 쓰지 않고 거절만 보존한다.
+            try:
+                replies = json.loads(value.partition(">")[2].rsplit("</", 1)[0])
+                answers = [r.get("answer", "") for r in replies if isinstance(r, dict)]
+            except (TypeError, ValueError):
+                return {}
+            value = "\n".join(a for a in answers if isinstance(a, str) and REJECT_PREVIEW_RE.search(a))
+            if not value:
+                return {}
+    return {"role": role, "message": value}
+
+
 def transcript_turns(path):
     """대화 기록 끝부분의 (역할, 본문) 목록(오래된 것부터). 역할을 모르면 빈 목록.
 
@@ -388,19 +463,64 @@ def transcript_turns(path):
                     continue
                 if not isinstance(data, dict):
                     continue
+                if data.get("type") == "response_item":
+                    data = codex_message(data)
                 role = str(data.get("role") or data.get("type") or "").lower()
                 if role not in {"user", "human", "assistant", "ai"}:
                     continue
                 body = data.get("message", data)
-                if role in {"user", "human"} and is_tool_result(body):
+                # 메타 줄(Stop 훅 피드백·시스템 알림)은 대표가 쓴 글이 아니다. 「Stop hook feedback:」 줄이 새 사용자 메시지로
+                # 읽혀 턴 끝 글의 `사후 검토:` 선언이 지워졌다(2026-12-13 피팅웹 교대 세션 재현).
+                # 대화 압축 요약 줄(isCompactSummary)도 대표 말이 아니다. 요약 속 「거절·아니」가 새 거절로 읽혀
+                # 대표의 「승인할게」가 압축 때마다 지워졌다(2026-12-13 플루미라 도메인 세션 재현).
+                if role in {"user", "human"} and not is_tool_result(body) and is_host_signal(data, body) and is_session_brief(body):
+                    turns.append(("brief", flatten_text(body)))
+                    if len(turns) >= TRANSCRIPT_TURNS_WANT:
+                        break
                     continue
-                turns.append((role, flatten_text(body)))
+                if role in {"user", "human"} and (is_tool_result(body) or data.get("isMeta") is True
+                                                  or data.get("isCompactSummary") is True or is_host_signal(data, body)):
+                    continue
+                text = flatten_text(body)
+                turns.append((role, strip_reminders(text) if role in {"user", "human"} else text))
                 if len(turns) >= TRANSCRIPT_TURNS_WANT:
                     break
     except OSError:
         return None
     turns.reverse()
+    # 긴 세션은 시작 브리프가 읽는 창(역할 줄 400개) 밖으로 밀려 승인 장부 시안을 잃는다(2026-12-15 애디라 교대 세션 재현).
+    # 창을 꽉 채워 읽었고 그 안에 브리프가 없으면 기록 앞부분에서 첫 브리프를 찾아 맨 앞에 둔다.
+    if len(turns) >= TRANSCRIPT_TURNS_WANT and not any(role == "brief" for role, _ in turns):
+        first = first_session_brief(path)
+        if first:
+            turns.insert(0, ("brief", first))
     return turns
+
+
+SESSION_BRIEF_SCAN_LINES = 60   # 시작 브리프는 기록 맨 앞(첫 사용자 줄)에 있다.
+
+
+def first_session_brief(path):
+    """기록 앞부분의 시작 브리프 본문. 없으면 빈 글."""
+    try:
+        with open(path, "rb") as handle:
+            for index, raw in enumerate(handle):
+                if index >= SESSION_BRIEF_SCAN_LINES:
+                    break
+                if b"api-request-blob" in raw[:300]:
+                    continue
+                try:
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(data, dict) or str(data.get("role") or data.get("type") or "").lower() not in {"user", "human"}:
+                    continue
+                body = data.get("message", data)
+                if not is_tool_result(body) and is_host_signal(data, body) and is_session_brief(body):
+                    return flatten_text(body)
+    except OSError:
+        return ""
+    return ""
 
 
 def cursor_parent_transcript(path):
@@ -452,27 +572,89 @@ def transcript_path_of(payload):
     cid = conversation_of(payload)
     if not cid or not re.fullmatch(r"[0-9a-fA-F-]{16,}", cid):
         return ""
-    root = os.path.join(os.path.expanduser("~"), ".cursor", "projects")
-    if not os.path.isdir(root):
-        return ""
     name = cid + ".jsonl"
-    try:
-        projects = os.listdir(root)
-    except OSError:
-        return ""
-    for project in projects:
-        candidate = os.path.join(root, project, "agent-transcripts", cid, name)
-        if os.path.isfile(candidate):
-            return candidate
+    for root in transcript_roots():
+        try:
+            projects = os.listdir(root)
+        except OSError:
+            continue
+        for project in projects:
+            candidate = os.path.join(root, project, "agent-transcripts", cid, name)
+            if os.path.isfile(candidate):
+                return candidate
     return ""
 
 
-def preview_allows(turns):
+def transcript_roots():
+    """Cursor 대화 기록 폴더들. Cursor 3 에이전트 창은 ~/.grok 쪽에 기록하고 경로를 주지 않는다(2026-12-18)."""
+    home = os.path.expanduser("~")
+    return [os.path.join(home, ".cursor", "projects"),
+            os.path.join(home, ".grok", "agent-host-daemon", "projects")]
+
+
+# 업무 대상·역할을 대비하는 표현과 누락 질문을 시안 철회로 누적하지 않는다.
+BUSINESS_NEGATION_RE = re.compile(
+    r"(?:상품|제품|서비스|사업장)(?:이|가)\s*아니라(?=\s|$)"
+    r"|누락된\s*(?:거|것)\s*아니(?:야|에요|죠)\s*[?？]"
+    r"|(?:고르|선택하|입력하|생각하)는\s*(?:게|것이)\s*아니(?:라|야|에요|죠)(?=[,.!\s]|$)")
+APPROVAL_REPORT_RE = re.compile(r"승인(?:을|이|의)?\s*(?:인식|감지|판정|검사|오류|문제|처리|기록|실패|누락)")
+
+
+def rejects_preview(text):
+    """업무 설명과 누락 질문 자체는 거절이 아니다. 같은 글에 실제 중단 지시가 남으면 존중한다."""
+    return REJECT_PREVIEW_RE.search(BUSINESS_NEGATION_RE.sub(" ", WAIT_QUESTION_RE.sub(" ", text)))
+
+
+# workflow/34 §2.1: 사용자 요청과 실제 변경 설명을 모두 본다. 단순히 앱·메뉴 이름을 언급한 경우는 제외한다.
+STRUCTURAL_UI_RE = re.compile(
+    r"(?:신규|새로운|새)\s*(?:관리자\s*)?(?:화면|페이지|모달|레이어|다이얼로그|UI|온보딩|흐름|기능\s*화면)(?!\s*(?:에서|의)\s*(?:오타|색상|문구))"
+    r"|(?:온보딩|첫\s*화면|첫\s*진입|가입\s*절차|설치\s*절차|화면\s*구성|레이아웃|(?:이동|진입|노출|메뉴|설정|단계)\s*순서|(?:화면|사용자|고객|전체)\s*흐름|버튼\s*위치)"
+    r"(?:을|를|은|는|도|부터|까지|전체|다시|전면|전부|새로|모두|직접|체계적으로|좀|더|잘|다|한번|제대로|점검하고|점검해서|[\s·,]){0,24}"
+    r"(?:재?설계|변경|바[꿔꾸]|개편|개선|수정|재구성|추가|만들|만드|옮|이동|도입|구현|리뉴얼|리디자인)"
+    r"|온보딩.{0,40}(?:신규\s*고객|처음\s*쓰는).{0,36}(?:개선|설계|개편|변경)"
+    r"|(?:배치|순서|흐름|동선)(?:를|을|도)?\s*(?:변경|바[꿔꾸]|재설계|개편)"
+    r"|(?:온보딩|설정|가입|설치)\s*단계\s*(?:를\s*)?(?:추가|삭제|생략|합치|분리)"
+    r"|(?:redesign|reorder|new|change)\s+(?:the\s+)?(?:onboarding|layout|screen|navigation|user flow)\b", re.I)
+CONTINUE_UI_RE = re.compile(r"^(?:그럼|계속|쭉|이어서|어디까지|됐어|진행\s*상황|진행\s*현황|알려줘|보고해줘|지금|완료됐어|[?？]|남은\s*작업도?|추천대로|진행해|해줘|응|네|[.\s!])+$")
+
+
+def history_question(text):
+    """기존 작업을 되묻는 과거형만 구분한다. 섞인 새 변경이나 구현 지시는 제외한다."""
+    changes = list(STRUCTURAL_UI_RE.finditer(text))
+    return (len(changes) == 1 and not figma_nodes(text)
+            and bool(re.fullmatch(r"했(?:지\s*않아|었지|지|나|어요|죠)\s*[?？]"
+                                  r"(?:[^?？.\n]{0,32}(?:인가|아닌가|였나|맞나|맞죠)\s*[?？]?)*",
+                                  text[changes[0].end():].strip()))
+            and not re.search(r"줘|주세|줄래|하자|바꿔|추가해|진행|만들|옮겨|대신|해줄|삭제|빼고", text))
+
+
+def structural_request(turns):
+    """명시적인 새 요청이 올 때까지 짧은 계속 지시는 직전 범위를 유지한다."""
+    for role, raw in reversed(turns):
+        if role not in {"user", "human", "brief"}:
+            continue
+        text = request_text(raw).strip()
+        if not text or HOOK_FOLLOWUP_RE.match(text) or CONTINUE_UI_RE.fullmatch(text):
+            continue
+        return bool(STRUCTURAL_UI_RE.search("\n".join(
+            line for line in text.splitlines() if not QUOTE_LINE_RE.match(line))))
+    return False
+
+
+def small_change(text):
+    """빈 선언이나 큰 변경이 섞인 사후 검토 선언으로 시안 단계를 건너뛰지 않는다."""
+    mark = POST_REVIEW_RE.search(text)
+    return bool(mark and re.search(r"[\w가-힣]", text[mark.end():].split("\n", 1)[0])
+                and not STRUCTURAL_UI_RE.search(text))
+
+
+def preview_allows(turns, session="", path="", *, require_design=False):
     """시안 생략·충실도 3 승인·피그마 주소 있는 승인·승인 장부에 있는 시안·최신 사용자 메시지 뒤 사후 검토만 통과.
 
     충실도 줄이 빠진 피그마 주소 승인은 충실도 2로 본다(줄이 빠졌다고 다시 묻지 않는다). `충실도: 1`만 열지 않는다.
     시안 이미지를 대화방에 올렸는지는 승인 요청을 보내는 순간 Stop 훅이 보고, 구현 때 다시 묻지 않는다(2026-11-18).
     """
+    require_design = require_design or structural_request(turns)
     grade, figma, approved, post_review = "", False, False, False
     scope = []
     withdrawn = False
@@ -483,31 +665,51 @@ def preview_allows(turns):
                 figma, approved, post_review, grade = True, False, False, ""
                 scope = [(role, text)]
             if POST_REVIEW_RE.search(text or "") and not withdrawn:
-                post_review = True
+                post_review = small_change(text) and not require_design
             found = FIDELITY_RE.findall(text or "")
             if found:
                 grade = found[-1]
             continue
+        if role == "brief":
+            # 시작 브리프: 승인·거절 판정 없이 시안 범위만 잡는다(승인은 승인 장부가 증명한다).
+            if figma_nodes(text):
+                scope = [(role, text)]
+            continue
         if role not in {"user", "human"}:
             continue
+        annotated = text.lstrip().startswith("# Response annotations:")
         text = request_text(text)
         if HOOK_FOLLOWUP_RE.match(text):
             continue
         post_review = False
         own = "\n".join(line for line in text.splitlines() if not QUOTE_LINE_RE.match(line))
+        if STRUCTURAL_UI_RE.search(own) and not (approved and history_question(own)) and not (
+                figma and SCOPED_APPROVAL_RE.fullmatch(own.strip())):
+            # 새 범위에는 앞선 시안과 세션 단위 승인을 이월하지 않는다.
+            approved, figma, grade, scope = False, False, "", []
         if figma_nodes(own):
             if figma_nodes(own) != [n for _, prev in scope for n in figma_nodes(prev)]:
                 approved, figma, grade = False, False, ""
             scope = [(role, own)]
         if REJECT_PREVIEW_RE.search(own):
-            approved, withdrawn, scope = False, True, []
+            # 부정 표현을 설명으로 분류해도 그 메시지로 승인을 만들어 내지 않는다.
+            if rejects_preview(own):
+                approved, withdrawn, scope = False, True, []
             continue
+        # 선택 인용에 붙은 ‘추천대로’는 다른 주제일 수 있어 명시한 시안 결정만 인정한다.
         said = said_clauses(own)
+        if annotated:
+            said = [c for c in said if re.search(r"(?:시안|디자인|화면)", c)]
         if any(SKIP_PREVIEW_RE.search(c) for c in said) or (
                 (grade == "3" or (figma and grade != "1")) and
-                any(APPROVE_PREVIEW_RE.search(c) and not re.search(r"확인|문의|여부|요청|검토해", c) for c in said)):
+                any(APPROVE_PREVIEW_RE.search(c) and not APPROVAL_REPORT_RE.search(c)
+                    and not re.search(r"확인|문의|여부|요청|검토해", c) for c in said)):
             approved, withdrawn = True, False
-    return not withdrawn and (approved or post_review or ledger_allows(scope))
+    # 새 화면 범위에서는 같은 세션 장부 가운데 그 범위 요청 뒤 대표 메시지로 적힌 승인만 연다(scope_uuids).
+    return not withdrawn and (approved or post_review or ledger_allows(scope)
+                              or (not require_design and session_ledger_allows(session, path=path))
+                              or (require_design and bool(uuids := scope_uuids(path))
+                                  and session_ledger_allows(session, path=path, uuids=uuids)))
 
 
 REPLY_MARK_RE = re.compile(r"<!--\s*reply\s*\d+\s*-->")
@@ -570,6 +772,118 @@ def ledger_allows(turns, ledger=None):
     return False
 
 
+# 시안을 바꾸는 코드: 만들기·붙이기·지우기·크기·속성 쓰기(`.x = …`). 이미지 내보내기·읽기만 하는 호출은 새 판이 아니다.
+# 페이지 이동(`figma.setCurrentPageAsync(p)`·`figma.currentPage = p`)은 시안을 바꾸지 않는다(2026-12-19 애디라: 승인 뒤 글자를 읽으려
+# 페이지만 옮긴 호출이 새 판으로 세어져 같은 세션 장부 승인이 무효가 됐다).
+FIGMA_WRITE_RE = re.compile(r"\.(?:create\w*|append\w*|insert\w*|remove\w*|resize\w*|rescale|set(?!CurrentPage(?:Async)?\s*\()\w+|clone|detach\w*|swap\w*|"
+                            r"group|ungroup|flatten|union|subtract|intersect|exclude|combineAsVariants|move\w*|relocate)\s*\(|"
+                            r"\bObject\.assign\s*\(|\[\s*[\"'`]\w+[\"'`]\s*\]\s*(?:=(?!=)|\()|"
+                            r"\.(?!currentPage\s*=)\w+\s*(?:\+|-)?=(?!=)")
+
+
+def last_figma_edit(path):
+    """대화 기록에서 시안을 바꾼 마지막 `use_figma` 호출 시각(epoch). 없으면 0, 기록을 못 읽으면 무한대(열지 않음)."""
+    if not path:
+        return float("inf")
+    try:
+        with open(path, "rb") as handle:
+            for raw in transcript_lines_reversed(handle):
+                if b"use_figma" not in raw or b'"tool_use"' not in raw:
+                    continue
+                try:
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                content = (data.get("message") or {}).get("content") if isinstance(data, dict) else None
+                if any(isinstance(b, dict) and b.get("type") == "tool_use" and str(b.get("name") or "").endswith("use_figma")
+                       and (FIGMA_WRITE_RE.search(str((b.get("input") or {}).get("code") or "")) or not (b.get("input") or {}).get("code"))
+                       for b in content or ()):
+                    stamp = str(data.get("timestamp") or "").replace("Z", "+00:00")
+                    try:
+                        from datetime import datetime
+                        return datetime.fromisoformat(stamp).timestamp()
+                    except ValueError:
+                        return float("inf")  # 시각을 모르는 고침은 승인 뒤 고친 것으로 본다
+    except OSError:
+        return float("inf")  # 고친 기록을 못 읽으면 같은 세션 장부로 열지 않는다
+    return 0.0
+
+
+# 범위 낱말이 든 시안 승인 한 문장(「신규 온보딩 시안 승인할게」). preview_allows가 주소 있는 승인에서 범위를 지우지 않는 꼴과 같다.
+SCOPED_APPROVAL_RE = re.compile(r"[^.!?\n]{0,40}시안(?:을|은|대로)?\s*승인(?:합니다|해|할게)?[.! ]*")
+
+
+def scope_uuids(path):
+    """지금 범위의 대표 승인 메시지 uuid들: 마지막 새 요청(계속 지시·훅 후속이 아닌 대표 메시지) 뒤 승인 마디가 있는 메시지. 못 읽으면 빈 집합.
+
+    2026-12-19 애디라 확장 검색 방문 화면: 새 화면 요청 → 주소 없이 PNG와 👉로 승인 요청 → 대표 「승인」. Stop 훅은 장부에 적었지만
+    새 화면 범위에서는 같은 세션 장부를 아예 보지 않아(앞 범위 승인이 이월될까 봐) 화면 수정이 막혔다. 장부 줄의 uuid가
+    이 범위 안 대표 메시지일 때만 열어, 앞 범위 승인은 여전히 이월하지 않는다. 시작 브리프는 대표 글이 아니라 넣지 않는다.
+    """
+    found = set()
+    if not path:
+        return found
+    try:
+        with open(path, "rb") as handle:
+            for raw in transcript_lines_reversed(handle):
+                if b"api-request-blob" in raw[:300] or b'"user"' not in raw:
+                    continue
+                try:
+                    data = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(data, dict) or str(data.get("type") or data.get("role") or "").lower() not in {"user", "human"}:
+                    continue
+                body = data.get("message", data)
+                if is_tool_result(body) or data.get("isMeta") is True or data.get("isCompactSummary") is True:
+                    continue
+                if is_host_signal(data, body):
+                    if is_session_brief(body):
+                        return found  # 범위는 시작 브리프부터다
+                    continue
+                text = request_text(strip_reminders(flatten_text(body))).strip()
+                own = "\n".join(line for line in text.splitlines() if not QUOTE_LINE_RE.match(line))
+                if (text and not HOOK_FOLLOWUP_RE.match(text) and not CONTINUE_UI_RE.fullmatch(text)
+                        and STRUCTURAL_UI_RE.search(own) and not SCOPED_APPROVAL_RE.fullmatch(own.strip())):
+                    return found  # 새 범위 요청 메시지 자신의 승인(「새 화면 추가해줘, 진행해」)은 이 범위 승인이 아니다
+                # 범위 안 대표 메시지 가운데 시안 승인 마디가 있는 것만 센다(장부 줄의 uuid가 「어디까지 됐어?」 같은 다른 메시지면 열지 않는다).
+                if data.get("uuid") and any(APPROVE_PREVIEW_RE.search(c) and not APPROVAL_REPORT_RE.search(c)
+                                            for c in said_clauses(own)):
+                    found.add(str(data["uuid"]))
+    except OSError:
+        return set()
+    return set()  # 범위 시작을 못 찾으면(부모·Cursor 하위 작업만 새 화면 요청) 앞 승인을 이월하지 않는다
+
+
+def session_ledger_allows(session, ledger=None, path="", uuids=None):
+    """이 세션에서 대표가 승인한 시안이 장부에 있고, 그 승인 뒤 Figma를 다시 고치지 않았으면 통과.
+
+    Stop 훅은 승인 요청 때 보낸 시안 이미지의 Figma 도구 기록으로 장부를 적는다. 그래서 대표 보고에 Figma 주소를 쓰지 않은
+    승인도 같은 세션의 구현을 연다(2026-12-15 대표 「이미지를 대화방에 올림으로써 불필요해진거잖아」).
+    승인 뒤 `use_figma`로 시안을 다시 고쳤으면 새 판이라 다시 승인받는다(글 속 새 Figma 주소가 승인을 지우는 것과 같다).
+    uuids를 주면 그 대표 메시지로 적힌 승인 줄만 센다(새 화면 범위, scope_uuids).
+    """
+    if not session:
+        return False
+    try:
+        with open(ledger or APPROVAL_LEDGER, encoding="utf-8") as handle:
+            rows = handle.read().splitlines()[-2000:]
+    except OSError:
+        return False
+    import time
+    oldest = time.time() - APPROVAL_LEDGER_DAYS * 86400
+    latest = 0.0
+    for raw in rows:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and str(row.get("session") or "") == str(session) and (
+                uuids is None or str(row.get("uuid") or "") in uuids):
+            latest = max(latest, float(row.get("epoch") or 0))
+    return latest >= oldest and latest >= last_figma_edit(path)
+
+
 def cursor_review_key(payload, path):
     """Cursor가 붙인 대화·생성 ID와 실제 파일 경로에만 선언을 연결한다."""
     conversation = payload.get("conversation_id")
@@ -590,6 +904,8 @@ def record_cursor_review(payload):
     if not re.fullmatch(r"사후[ \t]+검토[ \t]*[:：][ \t]*\S[^\r\n]*", comment):
         return
     if re.search(r"[\r\n;&|<>$`%!^*?\[\]]", command):
+        return
+    if not small_change(comment):
         return
     args = argv_of(prefix) or []
     # 한 명령에 파일 여러 개를 함께 선언할 수 있다(2026-11-27 파일마다 한 번씩 명령을 돌리느라 작업이 늘어졌다).
@@ -645,10 +961,17 @@ def visual_preview_block(payload):
     if turns is None:
         return PREVIEW_UNREAD
     parent = cursor_parent_transcript(path) if is_cursor(payload) else ""
-    if parent and preview_allows(transcript_turns(parent) or []):
+    parent_turns = (transcript_turns(parent) or []) if parent else []
+    large = structural_request(turns) or structural_request(parent_turns)
+    if parent and not structural_request(turns) and preview_allows(parent_turns):
         return ""
-    if preview_allows(turns) or cursor_review_allows(payload, paths):
+    if preview_allows(turns, "" if is_cursor(payload) else str(conversation_of(payload) or ""), path,
+                      require_design=large) or (not large and cursor_review_allows(payload, paths)):
         return ""
+    if large:
+        return ("[시안 승인 필요] 신규 화면·온보딩·이동 순서 변경은 사후 검토로 진행할 수 없습니다. "
+                "PC·모바일 전체 화면과 변경 전후를 제시하고 대표에게 시안 승인을 요청하세요. "
+                "승인 전에는 제품 화면 코드를 수정하지 않습니다. workflow/34 §2.1")
     if is_cursor(payload) and event_of(payload) == "pretooluse":
         return PREVIEW_DENY + CURSOR_REVIEW_GUIDANCE
     return PREVIEW_DENY
@@ -672,6 +995,17 @@ STAGE_DENY = (
 
 
 def request_text(text):
+    if (text or "").lstrip().startswith("# Response annotations:"):
+        raw, sep, tail = text.partition("<response-annotations>")[2].partition("</response-annotations>")
+        if not sep:
+            return ""
+        try:
+            comments = json.loads(raw)
+        except ValueError:
+            comments = []
+        return "\n".join([tail.strip().removeprefix("## My request:").strip()] +
+                         [item["annotation"] for item in (comments if isinstance(comments, list) else [])
+                          if isinstance(item, dict) and isinstance(item.get("annotation"), str)])
     match = USER_QUERY_RE.search(text or "")
     return match.group(1) if match else (text or "")
 
@@ -848,6 +1182,7 @@ def evaluate(payload):
 
 
 REPO_COPY = os.path.join(".cursor", "hooks", "boot-gate.py")
+CANON_COPY = os.path.join("templates", "boot_gate", "boot_gate.py")  # gpt 자신은 사본 없이 정본을 직접 부른다
 DELEGATED_ENV = "BOOT_GATE_DELEGATED"
 
 
@@ -859,14 +1194,18 @@ def worktree_copy(payload):
     훅 입력의 작업 폴더에서 위로 올라가며 처음 만나는 사본이 그 작업의 코드다. 레포 사본만 넘긴다.
     """
     here = os.path.realpath(os.path.abspath(__file__))
-    if not os.path.normcase(here).endswith(os.path.normcase(os.sep + REPO_COPY)):
-        return ""  # PC 전역 실행 판·정본 원본은 넘기지 않는다.
+    rel = next((r for r in (REPO_COPY, CANON_COPY) if os.path.normcase(here).endswith(os.path.normcase(os.sep + r))), "")
+    if not rel:
+        return ""  # PC 전역 실행 판은 넘기지 않는다.
     start = native_path(cwd_of(payload))
     if not start or not os.path.isabs(start):
         return ""
     folder = os.path.realpath(start)
     while True:
-        candidate = os.path.join(folder, REPO_COPY)
+        candidate = os.path.join(folder, rel)
+        if rel == CANON_COPY and not os.path.normcase(os.path.realpath(candidate)).startswith(
+                os.path.normcase(here[: -len(rel)])):
+            return ""  # 정본은 같은 gpt 폴더 안(워크트리)의 정본에만 넘긴다. 다른 저장소의 같은 이름 파일은 무시.
         if os.path.isfile(candidate):
             if os.path.normcase(os.path.realpath(candidate)) == os.path.normcase(here):
                 return ""
